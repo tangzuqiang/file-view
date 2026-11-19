@@ -21,3 +21,9 @@
 程序在后台运行，不显示 CMD 窗口。启动和错误信息记录在 EXE 同目录的 `file-view.log`；退出程序可在任务管理器中结束 `file-view.exe`。
 
 首次启动会创建 `file-view.db` SQLite 用户数据库。如果没有传 `-admin`，程序会自动生成管理员密码并写入 `file-view.log`。之后可在网页的“用户管理”中维护账号。部署或备份时保留 `file-view.exe` 和 `file-view.db` 即可。
+
+# 打包liunx 应用
+$env:GOOS="linux"
+$env:GOARCH="amd64"
+$env:CGO_ENABLED="0"
+go build -trimpath -ldflags="-s -w" -o file-view .

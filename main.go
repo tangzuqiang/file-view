@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -141,7 +142,7 @@ func run() error {
 	s.index = template.Must(template.New("index").Delims("[[", "]]").Parse(string(indexBytes)))
 	s.login = template.Must(template.New("login").Delims("[[", "]]").Parse(string(loginBytes)))
 	mux := http.NewServeMux()
-	mux.Handle(s.base+"/assets/", http.StripPrefix(s.base+"/assets/", http.FileServer(http.FS(mustSub(webFiles, "web/vendor")))))
+	mux.Handle(s.base+"/assets/", http.StripPrefix(s.base+"/assets/", embeddedAssetHandler()))
 	mux.HandleFunc(s.base+"/login", s.loginHandler)
 	mux.HandleFunc(s.base+"/logout", s.logoutHandler)
 	mux.HandleFunc(s.base+"/api/list", s.auth(s.listHandler))
@@ -149,11 +150,13 @@ func run() error {
 	mux.HandleFunc(s.base+"/api/mkdir", s.requireUpload(s.mkdirHandler))
 	mux.HandleFunc(s.base+"/api/delete", s.requireUpload(s.deleteHandler))
 	mux.HandleFunc(s.base+"/api/rename", s.requireUpload(s.renameHandler))
+	mux.HandleFunc(s.base+"/api/password", s.auth(s.passwordHandler))
 	mux.HandleFunc(s.base+"/api/admin/users", s.requireAdmin(s.usersHandler))
 	mux.HandleFunc(s.base+"/api/admin/settings", s.requireAdmin(s.settingsHandler))
 	mux.HandleFunc(s.base+"/api/raw", s.auth(s.rawHandler))
 	mux.HandleFunc(s.base+"/api/download", s.auth(s.downloadHandler))
 	mux.HandleFunc(s.base+"/api/zip", s.auth(s.zipHandler))
+	mux.HandleFunc(s.base+"/view/", s.viewHandler)
 	mux.HandleFunc(s.base+"/", s.auth(s.indexHandler))
 	previewMux := http.NewServeMux()
 	previewMux.HandleFunc(s.base+"/view/", s.viewHandler)
@@ -373,6 +376,25 @@ func mustSub(fsys fs.FS, dir string) fs.FS {
 		panic(err)
 	}
 	return s
+}
+
+// 内嵌脚本的 Content-Type 固定为 JavaScript，不读取操作系统的 MIME 数据库。
+// Linux 上的 /usr/share/mime/globs2 或 /etc/mime.types 可能把 .js 标成 text/plain；
+// 响应同时带有 X-Content-Type-Options: nosniff 时，浏览器会拒绝执行脚本。
+// 首页用 v-cloak 隐藏 #app，脚本不执行时看起来就是白屏。
+func embeddedAssetHandler() http.Handler {
+	files := http.FileServer(http.FS(mustSub(webFiles, "web/vendor")))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.ToLower(filepath.Ext(path.Clean(r.URL.Path))) {
+		case ".js":
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		case ".css":
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		case ".svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+		}
+		files.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) indexHandler(w http.ResponseWriter, r *http.Request) {
@@ -648,6 +670,60 @@ func boolInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+func (s *Server) passwordHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	user := currentUser(r)
+	if user.IsAdmin {
+		jsonError(w, "管理员账号不能在此修改密码", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+		ConfirmPassword string `json:"confirm_password"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		jsonError(w, "请求格式错误", http.StatusBadRequest)
+		return
+	}
+	if req.NewPassword != req.ConfirmPassword {
+		jsonError(w, "两次输入的新密码不一致", http.StatusBadRequest)
+		return
+	}
+	if req.NewPassword == req.CurrentPassword {
+		jsonError(w, "新密码不能与当前密码相同", http.StatusBadRequest)
+		return
+	}
+	var salt, hash string
+	err := s.db.QueryRow(`SELECT password_salt,password_hash FROM users WHERE id=?`, user.ID).Scan(&salt, &hash)
+	if err != nil || !verifyPassword(req.CurrentPassword, salt, hash) {
+		jsonError(w, "当前密码不正确", http.StatusBadRequest)
+		return
+	}
+	salt, hash, err = hashPassword(req.NewPassword)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, err = s.db.Exec(`UPDATE users SET password_salt=?,password_hash=? WHERE id=?`, salt, hash, user.ID); err != nil {
+		jsonError(w, "修改密码失败", http.StatusInternalServerError)
+		return
+	}
+	s.mu.Lock()
+	for token, session := range s.sessions {
+		if session.UserID == user.ID {
+			delete(s.sessions, token)
+		}
+	}
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: "fileview_session", Path: s.base + "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	log.Printf("用户 %s 已修改密码并退出登录", user.Username)
+	writeJSON(w, map[string]bool{"ok": true})
 }
 
 func (s *Server) currentRoot() string { s.rootMu.RLock(); defer s.rootMu.RUnlock(); return s.root }
