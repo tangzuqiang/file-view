@@ -860,6 +860,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	count := 0
+	var uploaded []string
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
@@ -937,6 +938,16 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		count++
+		uploaded = append(uploaded, name)
+	}
+	if len(uploaded) > 0 {
+		uploader := currentUser(r).Username
+		files := append([]string(nil), uploaded...)
+		go func() {
+			if err := sendUploadDingTalk(uploader, files); err != nil {
+				log.Printf("钉钉上传通知失败: %v", err)
+			}
+		}()
 	}
 	writeJSON(w, map[string]any{"ok": true, "count": count})
 }
