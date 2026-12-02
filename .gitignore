@@ -8,6 +8,7 @@ file-view-test.exe
 file-view.db
 file-view.db-*
 file-view.log
+file-view
 *.log
 
 # 临时文件
@@ -21,3 +22,4 @@ file-view.log
 .DS_Store
 Thumbs.db
 Desktop.ini
+
