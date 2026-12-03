@@ -938,18 +938,31 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		count++
-		uploaded = append(uploaded, name)
+		uploaded = append(uploaded, uploadNoticeFile(name))
 	}
 	if len(uploaded) > 0 {
 		uploader := currentUser(r).Username
+		filePath := uploadNoticeDir(r.URL.Query().Get("path"))
 		files := append([]string(nil), uploaded...)
 		go func() {
-			if err := sendUploadDingTalk(uploader, files); err != nil {
+			if err := sendUploadDingTalk(uploader, filePath, files); err != nil {
 				log.Printf("钉钉上传通知失败: %v", err)
 			}
 		}()
 	}
 	writeJSON(w, map[string]any{"ok": true, "count": count})
+}
+
+func uploadNoticeDir(currentDir string) string {
+	currentDir = strings.Trim(strings.ReplaceAll(currentDir, "\\", "/"), "/")
+	if currentDir == "" || currentDir == "." {
+		return "根目录"
+	}
+	return path.Clean(currentDir)
+}
+
+func uploadNoticeFile(name string) string {
+	return strings.Trim(strings.ReplaceAll(name, "\\", "/"), "/")
 }
 
 func safeUploadTarget(baseDir, relative string, directory bool) (string, error) {

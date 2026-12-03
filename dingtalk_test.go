@@ -10,8 +10,8 @@ import (
 )
 
 func TestUploadDingTalkTextMentionsEveryone(t *testing.T) {
-	text := uploadDingTalkText("admin", []string{"产品部/说明.docx", "报价.xlsx"})
-	for _, part := range []string{"上传人：", "admin", "上传文件：", "产品部/说明.docx", "报价.xlsx", "@所有人"} {
+	text := uploadDingTalkText("admin", "产品部/财税系统", []string{"子目录/说明.docx", "报价.xlsx"})
+	for _, part := range []string{"上传人：", "admin", "文件路径：", "产品部/财税系统", "上传文件：", "子目录/说明.docx", "报价.xlsx", "@所有人"} {
 		if !strings.Contains(text, part) {
 			t.Fatalf("通知缺少 %q：%s", part, text)
 		}
@@ -20,8 +20,23 @@ func TestUploadDingTalkTextMentionsEveryone(t *testing.T) {
 	for i := range long {
 		long[i] = "f"
 	}
-	if !strings.Contains(uploadDingTalkText("张三", long), "等共 31 个") {
+	if !strings.Contains(uploadDingTalkText("张三", "产品部", long), "等共 31 个") {
 		t.Fatal("超长文件列表应截断并标明总数")
+	}
+}
+
+func TestUploadNoticePartsSplitCurrentDirectoryAndFile(t *testing.T) {
+	if got := uploadNoticeDir("产品部/财税系统"); got != "产品部/财税系统" {
+		t.Fatalf("uploadNoticeDir() = %q", got)
+	}
+	if got := uploadNoticeDir(""); got != "根目录" {
+		t.Fatalf("根目录显示错误：%q", got)
+	}
+	if got := uploadNoticeDir(`产品部\财税系统`); got != "产品部/财税系统" {
+		t.Fatalf("反斜杠目录显示错误：%q", got)
+	}
+	if got := uploadNoticeFile(`子目录\报价.xlsx`); got != "子目录/报价.xlsx" {
+		t.Fatalf("上传文件显示错误：%q", got)
 	}
 }
 

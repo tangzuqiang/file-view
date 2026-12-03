@@ -49,10 +49,14 @@ func dingTalkLabel(name string) string {
 	return "<font colorTokenV2=common_gray1_color>" + name + "</font>"
 }
 
-func uploadDingTalkText(uploader string, files []string) string {
+func uploadDingTalkText(uploader, filePath string, files []string) string {
 	name := strings.TrimSpace(uploader)
 	if name == "" {
 		name = "未知用户"
+	}
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		filePath = "根目录"
 	}
 	shown := files
 	suffix := ""
@@ -64,16 +68,17 @@ func uploadDingTalkText(uploader string, files []string) string {
 	return strings.Join([]string{
 		"**文件上传**",
 		dingTalkLabel("上传人：") + " " + name,
+		dingTalkLabel("文件路径：") + " " + filePath,
 		dingTalkLabel("上传文件：") + " " + strings.Join(shown, "、") + suffix,
 		"@所有人",
 	}, "\n\n")
 }
 
-func sendUploadDingTalk(uploader string, files []string) error {
+func sendUploadDingTalk(uploader, filePath string, files []string) error {
 	if len(files) == 0 {
 		return nil
 	}
-	text := uploadDingTalkText(uploader, files)
+	text := uploadDingTalkText(uploader, filePath, files)
 	payload, err := json.Marshal(map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]string{
