@@ -74,6 +74,7 @@ type User struct {
 type contextKey string
 
 const userContextKey contextKey = "user"
+const sessionTTL = 7 * 24 * time.Hour
 
 type FileItem struct {
 	Name    string    `json:"name"`
@@ -228,6 +229,11 @@ func initDatabase(db *sql.DB, cfg Config) error {
 		CREATE TABLE IF NOT EXISTS settings (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS sessions (
+			token TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL
 		);`); err != nil {
 		return fmt.Errorf("初始化用户数据库失败: %w", err)
 	}
@@ -461,29 +467,66 @@ func (s *Server) loginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
+	expires := time.Now().Add(sessionTTL)
 	s.mu.Lock()
-	s.sessions[token] = Session{UserID: id, Expires: time.Now().Add(24 * time.Hour)}
+	s.sessions[token] = Session{UserID: id, Expires: expires}
 	s.cleanupSessionsLocked()
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "fileview_session", Value: token, Path: s.base + "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400})
-	http.Redirect(w, r, s.base+"/", http.StatusSeeOther)
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO sessions(token,user_id,expires_at) VALUES(?,?,?)`, token, id, expires.Unix()); err != nil {
+		http.Error(w, "无法保存会话", 500)
+		return
+	}
+	http.Redirect(w, r, s.base+"/?token="+url.QueryEscape(token), http.StatusSeeOther)
 }
 
 func (s *Server) logoutHandler(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie("fileview_session"); err == nil {
+	if token := sessionToken(r); token != "" {
 		s.mu.Lock()
-		delete(s.sessions, c.Value)
+		delete(s.sessions, token)
 		s.mu.Unlock()
+		if s.db != nil {
+			_, _ = s.db.Exec(`DELETE FROM sessions WHERE token=?`, token)
+		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: "fileview_session", Path: s.base + "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	s.setSessionCookie(w, r, "", -1)
 	http.Redirect(w, r, s.base+"/login", http.StatusSeeOther)
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	cookie := &http.Cookie{
+		Name:     "fileview_session",
+		Value:    value,
+		Path:     s.base + "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   maxAge,
+	}
+	if isSecureRequest(r) {
+		cookie.SameSite = http.SameSiteNoneMode
+		cookie.Secure = true
+	}
+	http.SetCookie(w, cookie)
+}
+
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Ssl"), "on")
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, ok := s.sessionUser(r)
 		if !ok {
-			http.Redirect(w, r, s.base+"/login", http.StatusSeeOther)
+			loginURL := s.base + "/login"
+			if sessionToken(r) != "" {
+				loginURL += "?expired=1"
+			}
+			http.Redirect(w, r, loginURL, http.StatusSeeOther)
 			return
 		}
 		next(w, r.WithContext(context.WithValue(r.Context(), userContextKey, user)))
@@ -491,21 +534,36 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) sessionUser(r *http.Request) (User, bool) {
-	c, err := r.Cookie("fileview_session")
-	if err != nil {
+	token := sessionToken(r)
+	if token == "" {
 		return User{}, false
 	}
 	s.mu.Lock()
-	session, ok := s.sessions[c.Value]
+	session, ok := s.sessions[token]
+	s.mu.Unlock()
+	if !ok && s.db != nil {
+		var userID int64
+		var expiresAt int64
+		if err := s.db.QueryRow(`SELECT user_id,expires_at FROM sessions WHERE token=?`, token).Scan(&userID, &expiresAt); err == nil {
+			session = Session{UserID: userID, Expires: time.Unix(expiresAt, 0)}
+			ok = true
+			s.mu.Lock()
+			s.sessions[token] = session
+			s.mu.Unlock()
+		}
+	}
 	if !ok || time.Now().After(session.Expires) {
-		delete(s.sessions, c.Value)
+		s.mu.Lock()
+		delete(s.sessions, token)
 		s.mu.Unlock()
+		if s.db != nil {
+			_, _ = s.db.Exec(`DELETE FROM sessions WHERE token=?`, token)
+		}
 		return User{}, false
 	}
-	s.mu.Unlock()
 	var u User
 	var admin, upload int
-	err = s.db.QueryRow(`SELECT id,username,is_admin,can_upload,created_at FROM users WHERE id=?`, session.UserID).Scan(&u.ID, &u.Username, &admin, &upload, &u.CreatedAt)
+	err := s.db.QueryRow(`SELECT id,username,is_admin,can_upload,created_at FROM users WHERE id=?`, session.UserID).Scan(&u.ID, &u.Username, &admin, &upload, &u.CreatedAt)
 	if err != nil {
 		return User{}, false
 	}
@@ -513,12 +571,29 @@ func (s *Server) sessionUser(r *http.Request) (User, bool) {
 	u.CanUpload = upload != 0
 	return u, true
 }
+
+func sessionToken(r *http.Request) string {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
+		return token
+	}
+	if c, err := r.Cookie("fileview_session"); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
 func (s *Server) cleanupSessionsLocked() {
 	now := time.Now()
 	for k, v := range s.sessions {
 		if now.After(v.Expires) {
 			delete(s.sessions, k)
 		}
+	}
+	if s.db != nil {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE expires_at<?`, now.Unix())
 	}
 }
 
@@ -721,7 +796,10 @@ func (s *Server) passwordHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "fileview_session", Path: s.base + "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	if s.db != nil {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE user_id=?`, user.ID)
+	}
+	s.setSessionCookie(w, r, "", -1)
 	log.Printf("用户 %s 已修改密码并退出登录", user.Username)
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -1267,7 +1345,6 @@ func methodNotAllowed(w http.ResponseWriter) {
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
